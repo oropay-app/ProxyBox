@@ -1,16 +1,25 @@
 """Optional paired-iPhone location jobs. HTTP rendering never contacts a phone."""
 import copy
+from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
+import selectors
 import signal
 import subprocess
 import threading
 import time
 
 FILES = ('proxy.json', 'devices.json', 'library.json', 'ios-location.json')
+
+
+@dataclass(frozen=True)
+class Attempt:
+    route: str
+    retry_at: float = float('inf')
+    delay: int = 0
 
 
 def guards(etc, names=FILES):
@@ -41,28 +50,64 @@ def routing_key(etc):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def call_bridge(request):
+def call_bridge(request, *, prepare=None):
+    """Keep the authenticated tunnel while the panel resolves the assigned exit."""
     executable = os.environ.get('GEOBOX_IOS_PYTHON', '/opt/geobox-ios/venv/bin/python')
     helper = os.environ.get('GEOBOX_IOS_BRIDGE', '/opt/geobox/ios_device_bridge.py')
     env = dict(os.environ, GEOBOX_IOS_HOME='/var/lib/geobox/ios')
-    process = subprocess.Popen([executable, helper], stdin=subprocess.PIPE,
+    args = [executable, helper] + (['--session'] if prepare else [])
+    process = subprocess.Popen(args, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                text=True, env=env, start_new_session=True)
+    submitted = False
     try:
-        out, _ = process.communicate(json.dumps(request), timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-        return {'ok': False, 'status': 'unknown', 'outcome': 'unknown'}
-    try:
+        if prepare:
+            process.stdin.write(json.dumps(request) + '\n')
+            process.stdin.flush()
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                if not selector.select(timeout=65):
+                    raise TimeoutError
+            first = json.loads(process.stdout.readline(8193))
+            if first.get('ready') is not True:
+                if first.get('ok') is False:
+                    return dict(first, outcome='not_sent', status='error')
+                raise ValueError('missing session handshake')
+            command = prepare(first.get('device_ipv4'))
+            if command is None:
+                process.communicate('', timeout=10)
+                return {'ok': False, 'outcome': 'not_sent'}
+            request = command
+        data = json.dumps(request) + '\n'
+        submitted = request.get('action') in ('set', 'clear')
+        out, _ = process.communicate(data, timeout=180)
         value = json.loads(out)
-        return value if isinstance(value, dict) else {'ok': False, 'status': 'error'}
-    except ValueError:
-        return {'ok': False, 'status': 'unknown', 'outcome': 'unknown'}
+        if not isinstance(value, dict) or type(value.get('ok')) is not bool:
+            raise ValueError('invalid bridge response')
+        if submitted and value.get('ok') and (value.get('action') != request['action']
+                or value.get('device_id') != request['device_id'] or value.get('status') != 'accepted'):
+            raise ValueError('invalid acknowledgment')
+        return value
+    except (ValueError, AttributeError, OSError, subprocess.TimeoutExpired):
+        if submitted:
+            return {'ok': False, 'status': 'unknown', 'outcome': 'unknown'}
+        return {'ok': False, 'status': 'error', 'outcome': 'not_sent'}
+    finally:
+        if process.poll() is None:
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(process.pid, sig)
+                        process.wait(timeout=8)
+                        break
+                    except ProcessLookupError:
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+        process.stdin.close()
+        process.stdout.close()
 
 
 class Controller:
@@ -81,8 +126,32 @@ class Controller:
         self.devices = []
         self.results = {}
         self.attempts = {}
-        self.next_try = {}
+        self.addresses = {}
+        self.stations = None
         self.thread = None
+
+    def observe_clients(self, clients):
+        """A new Wi-Fi session invalidates delivery, never authenticates a phone."""
+        current = {c['ip']: (c['mac'], c.get('joined_at')) for c in clients if c.get('ip')}
+        with self.lock:
+            previous, self.stations = self.stations, current
+            if previous is None:
+                return
+            joined = set()
+            for ip, (mac, start) in current.items():
+                old_mac, old_start = previous.get(ip, (None, None))
+                # iw reports whole seconds. Ignore rounding noise between samples.
+                if mac != old_mac or (start and old_start and start > old_start + 3):
+                    joined.add(ip)
+            if not joined:
+                return
+            for device_id in list(self.attempts):
+                address = self.addresses.get(device_id)
+                # DHCP can give a returning phone another address. Re-discover
+                # by pairing ID if its last address is no longer connected.
+                if address in joined or address not in current:
+                    self.attempts.pop(device_id)
+                    self.wake.set()
 
     def _config(self):
         try:
@@ -126,11 +195,13 @@ class Controller:
                 devices.append(item)
             return {'available': bool(self.available()), 'devices': devices,
                     'busy': self.operation.locked(),
-                    'setup_message': 'При включённом автообновлении меняем координаты при смене профиля прокси. '
-                                     'Точность зависит от базы геолокации IP; GPS-проверка выполняется на телефоне.'}
+                    'setup_message': 'Автообновление отправляет координаты при смене профиля прокси и после '
+                                     'переподключения iPhone к Wi-Fi GeoBox. Проверь результат в Картах.'}
 
     def _result(self, device_id, status, message, city=''):
         with self.lock:
+            if status != 'running':
+                print('ios-location status=' + status, flush=True)
             self.results[device_id] = {'status': status, 'message': message,
                                        'city': city, 'updated_at': time.time()}
 
@@ -153,9 +224,11 @@ class Controller:
                 self._save(config)
             if action == 'sync' and entry.get('pending_clear'):
                 return ('err', 'Сначала дождись возврата реальной геолокации.')
-            self.attempts.pop(device_id, None)
-            self.next_try.pop(device_id, None)
-        self.wake.set()
+            if action == 'sync':
+                intent = guards(self.etc, ('ios-location.json',))
+            else:
+                self.attempts.pop(device_id, None)
+                self.wake.set()
         if action == 'auto_on':
             return ('ok', 'Автообновление включено. iPhone должен быть в Wi-Fi GeoBox.')
         if action == 'auto_off':
@@ -163,50 +236,74 @@ class Controller:
         if action == 'clear':
             self._result(device_id, 'pending_clear', 'Возврат поставлен в очередь; автообновление выключено.')
             return ('ok', 'Возврат реальной геолокации поставлен в очередь. Если iPhone недоступен, дождёмся подключения.')
-        return self._perform(device_id, 'set')
+        return self._perform(device_id, 'set', intent, manual=True)
 
-    def _perform(self, device_id, action, expected_intent=None):
+    def _perform(self, device_id, action, intent, *, manual=False):
         if self.pause_when():
             return ('warn', 'Дождись завершения сопряжения iPhone.')
-        if not self.operation.acquire(blocking=False):
-            if action == 'clear':
-                self._result(device_id, 'pending_clear', 'Возврат поставлен в очередь; автообновление выключено.')
-                return ('warn', 'Возврат поставлен в очередь.')
-            return ('warn', 'Уже выполняется команда iPhone. Повтори после её завершения.')
-        mutation_attempted = False
-        intent = None
+        with self.lock:
+            if guards(self.etc, ('ios-location.json',)) != intent:
+                return ('warn', 'Команда отменена: настройки изменились.')
+            route = routing_key(self.etc)
+            last = self.attempts.get(device_id)
+            same_route = last and last.route == route
+            if not manual and same_route and time.monotonic() < last.retry_at:
+                return
+            if not self.operation.acquire(blocking=False):
+                return ('warn', 'Уже выполняется команда iPhone. Повтори после её завершения.')
+            attempt = Attempt(route)
+            self.attempts[device_id] = attempt
+        success = False
         try:
-            self._result(device_id, 'running', 'Подключаемся к сопряжённому iPhone…')
-            # Capture the user's intent before potentially slow connection/image work.
+            outcome = self._send(device_id, action, intent)
+            success = outcome[0] == 'ok'
+            return outcome
+        finally:
             with self.lock:
-                intent = expected_intent or guards(self.etc, ('ios-location.json',))
-                if guards(self.etc, ('ios-location.json',)) != intent:
-                    return ('warn', 'Команда отменена: настройки изменились.')
-            identified = self.bridge({'action': 'identify', 'device_id': device_id})
-            if not identified.get('ok'):
-                return self._failed(device_id, action, identified, intent)
-            address = identified.get('device_ipv4')
+                self.operation.release()
+                # A reconnect or explicit toggle during the call supersedes this attempt.
+                if not success and self.attempts.get(device_id) is attempt:
+                    delay = min(120, last.delay * 2) if same_route and last.delay and not manual else 15
+                    self.attempts[device_id] = Attempt(route, time.monotonic() + delay, delay)
+
+    def _send(self, device_id, action, intent):
+        mutation_attempted = False
+        cancelled = None
+        city = ''
+        def prepare(address):
+            nonlocal cancelled, city, mutation_attempted
             try:
                 in_wifi = ipaddress.ip_address(address) in ipaddress.ip_network('10.77.0.0/24')
             except (ValueError, TypeError):
                 in_wifi = False
             if not in_wifi:
                 self._result(device_id, 'offline', 'Подключи iPhone к Wi-Fi GeoBox.')
-                return ('warn', 'Подключи iPhone к Wi-Fi GeoBox.')
+                cancelled = ('warn', 'Подключи iPhone к Wi-Fi GeoBox.')
+                return None
+            with self.lock:
+                self.addresses[device_id] = address
             request = {'action': action, 'device_id': device_id,
                        'guard': dict(guards(self.etc), **intent), 'expected_ipv4': address}
-            city = ''
             if action == 'set':
                 geo = self.resolve_geo(address)
                 if not geo or not geo.get('ok'):
                     message = (geo or {}).get('message', 'Не удалось определить геолокацию прокси.')
                     self._result(device_id, 'error', message)
-                    return ('err', message)
+                    cancelled = ('err', message)
+                    return None
                 request.update(latitude=geo['latitude'], longitude=geo['longitude'])
                 request['guard'] = dict(geo['guards'], **intent)
                 city = geo.get('city', '')
             mutation_attempted = True
-            result = self.bridge(request)
+            return request
+
+        try:
+            self._result(device_id, 'running', 'Подключаемся к сопряжённому iPhone…')
+            result = self.bridge({'action': 'identify', 'device_id': device_id}, prepare=prepare)
+            if cancelled:
+                return cancelled
+            if not mutation_attempted:
+                result = dict(result, ok=False, status='error', outcome='not_sent')
             if not result.get('ok'):
                 return self._failed(device_id, action, result, intent)
             if action == 'clear':
@@ -231,10 +328,11 @@ class Controller:
                 return self._failed(device_id, action, {'outcome': 'unknown'}, intent)
             self._result(device_id, 'error', 'Не удалось выполнить команду. Настройки прокси не менялись.')
             return ('err', 'Не удалось выполнить команду iPhone.')
-        finally:
-            self.operation.release()
 
     def _failed(self, device_id, action, result, expected_intent):
+        stage = result.get('stage')
+        if stage in ('connect', 'lookup', 'developer_image', 'location_service', 'invoke'):
+            print('ios-location failed stage=' + stage, flush=True)
         unknown = result.get('outcome') == 'unknown' or result.get('status') == 'unknown'
         stale = result.get('status') == 'stale_request' or result.get('error') == 'stale_request'
         if unknown:
@@ -266,26 +364,16 @@ class Controller:
             entry = config.get(device_id, {})
             if not entry.get('pending_clear') and entry.get('auto') is not True:
                 continue
-            fingerprint = routing_key(self.etc)
-            if time.monotonic() < self.next_try.get(device_id, 0):
-                continue
-            if not entry.get('pending_clear') and self.attempts.get(device_id) == fingerprint:
-                continue
-            self.attempts[device_id] = fingerprint
-            outcome = self._perform(device_id, 'clear' if entry.get('pending_clear') else 'set', intent)
-            if outcome[0] != 'ok':
-                # Reconnect retry only while user intent remains enabled; unknown disables it.
-                self.attempts.pop(device_id, None)
-                self.next_try[device_id] = time.monotonic() + 120
+            self._perform(device_id, 'clear' if entry.get('pending_clear') else 'set', intent)
 
     def start(self):
         if self.thread is not None:
             return
         def work():
-            refreshed = 0
+            refreshed = None
             while not self.stopped.is_set():
                 try:
-                    if time.monotonic() - refreshed > 60:
+                    if refreshed is None or time.monotonic() - refreshed > 60:
                         self.refresh_devices()
                         refreshed = time.monotonic()
                     self.tick()

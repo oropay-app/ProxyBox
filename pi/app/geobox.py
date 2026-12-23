@@ -1543,7 +1543,10 @@ def clients():
         elif cur and line.startswith('signal:'):
             st[cur]['signal'] = line.split(':', 1)[1].strip().split('[')[0].strip()
         elif cur and line.startswith('connected time:'):
-            st[cur]['time'] = _dur(line.split(':', 1)[1].strip().split()[0])
+            seconds = line.split(':', 1)[1].strip().split()[0]
+            st[cur]['time'] = _dur(seconds)
+            if seconds.isascii() and seconds.isdigit():
+                st[cur]['joined_at'] = int(time.time()) - int(seconds)
     leases = {}
     try:
         with open(LEASES) as f:
@@ -1556,7 +1559,8 @@ def clients():
     res = []
     for mac, d in st.items():
         ip, name = leases.get(mac, ('', ''))
-        res.append({'mac': mac, 'ip': ip, 'name': name, 'signal': d.get('signal', ''), 'time': d.get('time', '')})
+        res.append({'mac': mac, 'ip': ip, 'name': name, 'signal': d.get('signal', ''),
+                    'time': d.get('time', ''), 'joined_at': d.get('joined_at')})
     return res
 
 
@@ -1596,6 +1600,8 @@ def refresh_telemetry():
         snapshot.update(radios=wifi_radio.inventory(), radio_time=time.time())
     # Publish station/service state before potentially slow counter collection.
     telemetry = snapshot
+    if ios_manager is not None:
+        ios_manager.observe_clients(snapshot['clients'])
     try:
         trmod.update(run, {ip: v[0] for ip, v in _leases().items()})
         telemetry = dict(snapshot, traffic=trmod.summary())

@@ -383,8 +383,10 @@ Enabling auto-update also schedules an attempt with the current proxy profile.
 Without auto-update, the previous coordinates can remain after changing proxies.
 When the phone is unavailable, a new location may not be delivered immediately.
 An unknown command outcome stops automatic retries; inspect the phone and panel status.
-Auto-update follows proxy-profile changes, not every invisible IP rotation within
-the same provider configuration.
+Auto-update sends coordinates when the proxy profile changes or the iPhone
+reconnects to GeoBox Wi-Fi. If the connection fails before delivery, retries
+back off from 15 seconds to two minutes. A new profile or a reconnect skips
+this delay. Provider-side IP rotation alone does not trigger an update.
 
 Coordinates come from IP geolocation of the phone's assigned proxy, or the
 default proxy when no assignment exists. A failed proxy or geolocation lookup

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-request, private Wi-Fi CoreDevice bridge (pymobiledevice3==11.49.0).
+"""Private Wi-Fi CoreDevice bridge (pymobiledevice3==11.49.0).
 
 Only the service environment chooses the record directory; requests never contain
 paths or endpoints. Acknowledgement does not prove the phone's observed location.
@@ -28,6 +28,7 @@ GUARD_PATHS = {name: Path("/etc/geobox") / name for name in
                ("proxy.json", "devices.json", "library.json", "ios-location.json")}
 ID_RE = re.compile(r"[A-Za-z0-9-]{8,80}\Z")
 TOTAL_TIMEOUT = 140
+LOOKUP_TIMEOUT = 50
 
 
 class BridgeError(Exception):
@@ -239,19 +240,38 @@ class PmdBackend:
             await asyncio.wait_for(service.close(), 5)
 
 
-async def perform(request, backend, *, guard_check=check_guard):
+def session_command(command, identifier, address):
+    """Only one guarded mutation for the phone that owns this open tunnel."""
+    value = validate_request(command)
+    if (value['action'] not in ('set', 'clear') or value['device_id'] != identifier
+            or 'guard' not in value or not address or value.get('expected_ipv4') != address):
+        raise BridgeError('stale_request')
+    return value
+
+
+async def perform(request, backend, *, guard_check=check_guard, prepare=None):
     """Mocks inject only the transport; identity, guards and mutation order stay here."""
     sent = False
     accepted = None
     action = request["action"]
+    stage = 'connect'
     async def operation():
-        nonlocal sent, accepted
-        async with backend.connection(request["device_id"], tunnel=action != "identify") as (details, rsd):
+        nonlocal sent, accepted, stage, action
+        command = request
+        async with backend.connection(request["device_id"], tunnel=prepare is not None or action != "identify") as (details, rsd):
             if details.get("device_id") != request["device_id"]:
                 raise BridgeError("identity_mismatch")
-            if action == "identify":
+            if prepare is not None:
+                stage = 'lookup'
+                address = details.get('device_ipv4')
+                reply = await asyncio.wait_for(prepare(address), LOOKUP_TIMEOUT)
+                command = session_command(reply, request['device_id'], address)
+                guard_check(command['guard'])
+                action = command['action']
+            elif action == "identify":
                 accepted = {"status": "ok", **details}
                 return
+            stage = 'developer_image'
             ready = await asyncio.wait_for(backend.ddi_ready(rsd), 12)
             if not ready:
                 if action == "inspect":
@@ -266,14 +286,16 @@ async def perform(request, backend, *, guard_check=check_guard):
                 ready = await asyncio.wait_for(backend.ddi_ready(rsd), 12)
                 if not ready:
                     raise BridgeError("ddi_unavailable")
+            stage = 'location_service'
             async with backend.location(rsd) as location:
                 if action in ("set", "clear"):
-                    guard_check(request.get("guard"))
-                    if (request.get("expected_ipv4") is not None and
-                            details.get("device_ipv4") != request["expected_ipv4"]):
+                    guard_check(command.get("guard"))
+                    if (command.get("expected_ipv4") is not None and
+                            details.get("device_ipv4") != command["expected_ipv4"]):
                         raise BridgeError("stale_request")
-                payload = ({"latitude": request["latitude"], "longitude": request["longitude"]}
+                payload = ({"latitude": command["latitude"], "longitude": command["longitude"]}
                            if action == "set" else {})
+                stage = 'invoke'
                 sent = action in ("set", "clear")
                 response = await asyncio.wait_for(location.invoke(
                     FEATURE, payload, action_identifier="com.apple.coredevice.action." + ACTIONS[action]), 20)
@@ -282,19 +304,21 @@ async def perform(request, backend, *, guard_check=check_guard):
                 accepted = {"status": "accepted" if sent else "ok", **details,
                             "ddi_ready": True, "location_verified": False}
     try:
-        await asyncio.wait_for(operation(), TOTAL_TIMEOUT)
+        await asyncio.wait_for(operation(), TOTAL_TIMEOUT + (LOOKUP_TIMEOUT if prepare else 0))
     except Exception as exc:
         if accepted is not None:
             accepted["cleanup_warning"] = True
         else:
             return {"ok": False, "status": "error", "error": exc.code if isinstance(exc, BridgeError) else
                     ("timeout" if isinstance(exc, TimeoutError) else "device_operation_failed"),
-                    "outcome": "unknown" if sent else "not_sent", "action": action}
+                    "outcome": "unknown" if sent else "not_sent", "action": action, "stage": stage}
     return {"ok": True, "action": action, **accepted}
 
 
-def run(request):
+def run(request, *, prepare=None):
     request = validate_request(request)
+    if prepare is not None and request['action'] != 'identify':
+        raise BridgeError('invalid_request')
     folder = private_home()
     records = pair_records(folder)
     if request["action"] == "devices":
@@ -305,7 +329,16 @@ def run(request):
         raise BridgeError("device_not_paired")
     # Serialize all connections too: concurrent tunnels use the same TUN name.
     with mutation_lock(folder):
-        return asyncio.run(perform(request, PmdBackend(folder, records)))
+        return asyncio.run(perform(request, PmdBackend(folder, records), prepare=prepare))
+
+
+def exchange(address, output, source):
+    # Private process pipes. Never publish a pairing ID, location or proxy here.
+    print(json.dumps({'ready': True, 'device_ipv4': address}), file=output, flush=True)
+    line = source.readline(8193)
+    if not line or len(line) > 8192:
+        raise BridgeError('invalid_request')
+    return json.loads(line)
 
 
 def main():
@@ -313,19 +346,24 @@ def main():
     # stdout/stderr. The parent must also enforce a process timeout when spawning.
     logging.disable(logging.CRITICAL)
     os.umask(0o077)
+    session = sys.argv[1:] == ['--session']
+    output, source = sys.stdout, sys.stdin.buffer
+    async def prepare(address):
+        # Keep the tunnel event loop responsive during the panel's proxy lookup.
+        return await asyncio.to_thread(exchange, address, output, source)
     def deadline(*_):
         os.write(1, b'{"ok":false,"status":"error","error":"deadline","outcome":"unknown"}\n')
         os._exit(124)
     if hasattr(signal, "SIGALRM"):
         signal.signal(signal.SIGALRM, deadline)
-        signal.alarm(150)
+        signal.alarm(150 + (LOOKUP_TIMEOUT if session else 0))
     try:
-        raw = sys.stdin.buffer.read(8193)
+        raw = source.readline(8193) if session else source.read(8193)
         if len(raw) > 8192:
             raise BridgeError("invalid_request")
         request = json.loads(raw)
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            result = run(request)
+            result = run(request, prepare=prepare if session else None)
     except Exception as exc:
         result = {"ok": False, "status": "error", "error": exc.code if isinstance(exc, BridgeError) else
                   "bridge_unavailable", "outcome": "not_sent"}
